@@ -23,6 +23,16 @@ unsigned short inw(unsigned short port) {
     return result;
 }
 
+void outl(unsigned short port, unsigned int data) {
+    asm volatile("outl %0, %1" : : "a"(data), "Nd"(port));
+}
+
+unsigned int inl(unsigned short port) {
+    unsigned int result;
+    asm volatile("inl %1, %0" : "=a"(result) : "Nd"(port));
+    return result;
+}
+
 void clear_screen() {
     char* vga = (char*) VGA_ADDRESS;
     for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++) {

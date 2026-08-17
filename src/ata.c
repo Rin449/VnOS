@@ -50,7 +50,6 @@ static int ata_wait_drq(void) {
             inb(ATA_ERROR);
             return ATA_ERR_DRIVE;
         }
-        if (s & (ATA_SR_ERR || ATA_SR_DF)) return ATA_ERR_DRIVE;
         if (s & ATA_SR_DRQ) return ATA_OK;
     }
     return ATA_ERR_TIMEOUT;

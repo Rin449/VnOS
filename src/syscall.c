@@ -123,3 +123,68 @@ int user_mkdir(const char* path) {
     asm volatile ("int $0x80" : "=a"(ret) : "a"(SYS_MKDIR), "b"((uint32_t)path) : "memory");
     return ret;
 }
+
+void user_exit_code(int code) {
+    asm volatile("int $0x80" :: "a"(SYS_EXIT), "b"((uint32_t)code) : "memory");
+    while (1);
+}
+
+int user_waitpid(int pid, int* status, int options) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_WAITPID), "b"((uint32_t)pid), "c"((uint32_t)status), "d"((uint32_t)options) : "memory");
+    return ret;
+}
+
+int user_kill(int pid, int sig) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_KILL), "b"((uint32_t)pid), "c"((uint32_t)sig) : "memory");
+    return ret;
+}
+
+int user_getpid(void) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_GETPID) : "memory");
+    return ret;
+}
+
+int user_getppid(void) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_GETPPID) : "memory");
+    return ret;
+}
+
+int user_ps(char* buffer, unsigned int max_len) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_PS), "b"((uint32_t)buffer), "c"(max_len) : "memory");
+    return ret;
+}
+
+int user_link(const char* oldpath, const char* newpath) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_LINK), "b"((uint32_t)oldpath), "c"((uint32_t)newpath) : "memory");
+    return ret;
+}
+
+int user_symlink(const char* target, const char* linkpath) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_SYMLINK), "b"((uint32_t)target), "c"((uint32_t)linkpath) : "memory");
+    return ret;
+}
+
+int user_readlink(const char* path, char* buf, unsigned int max_len) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_READLINK), "b"((uint32_t)path), "c"((uint32_t)buf), "d"(max_len) : "memory");
+    return ret;
+}
+
+int user_chmod(const char* path, uint16_t mode) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_CHMOD), "b"((uint32_t)path), "c"((uint32_t)mode) : "memory");
+    return ret;
+}
+
+int user_stat(const char* path, void* stat_buf) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(SYS_STAT), "b"((uint32_t)path), "c"((uint32_t)stat_buf) : "memory");
+    return ret;
+}

@@ -98,7 +98,7 @@ int elf_load(const char* filename, uint32_t* entry_point, uint32_t* pd) {
     paging_switch_to((uint32_t*)active_cr3);
 
     print_string("ELF: Loaded successfully. Entry: 0x");
-    print_uint(*entry_point);
+    print_hex(*entry_point);
     print_string("\r\n");
 
     ret = 0;

@@ -38,6 +38,20 @@ idt_ptr_t idt_ptr;
 
 extern void irq0_handler_asm();
 extern void irq1_handler_asm();
+extern void irq2_handler_asm();
+extern void irq3_handler_asm();
+extern void irq4_handler_asm();
+extern void irq5_handler_asm();
+extern void irq6_handler_asm();
+extern void irq7_handler_asm();
+extern void irq8_handler_asm();
+extern void irq9_handler_asm();
+extern void irq10_handler_asm();
+extern void irq11_handler_asm();
+extern void irq12_handler_asm();
+extern void irq13_handler_asm();
+extern void irq14_handler_asm();
+extern void irq15_handler_asm();
 extern void isr0_handler_asm();
 extern void isr6_handler_asm();
 extern void isr13_handler_asm();
@@ -46,6 +60,45 @@ extern char get_key(void);
 extern void read_line_user(char* buffer, unsigned int max_len);
 extern void syscall_handler_asm(); 
 extern void idt_load(unsigned int pointer);
+
+static void (*irq_handlers[16])(void) = {0};
+
+void register_irq_handler(uint8_t irq, void (*handler)(void)) {
+    if (irq < 16) {
+        irq_handlers[irq] = handler;
+    }
+}
+
+void pic_unmask_irq(uint8_t irq) {
+    uint16_t port;
+    uint8_t value;
+    if (irq < 8) {
+        port = 0x21;
+    } else {
+        port = 0xA1;
+        irq -= 8;
+        uint8_t master_mask = inb(0x21) & ~(1 << 2);
+        outb(0x21, master_mask);
+    }
+    value = inb(port) & ~(1 << irq);
+    outb(port, value);
+}
+
+
+
+static volatile int irq_nesting = 0;
+
+void irq_common_handler_c(uint32_t irq) {
+    irq_nesting++;
+    if (irq < 16 && irq_handlers[irq] != NULL) {
+        irq_handlers[irq]();
+    }
+    if (irq >= 8) {
+        outb(0xA0, 0x20);
+    }
+    outb(0x20, 0x20);
+    irq_nesting--;
+}
 
 char keyboard_buffer_pop(void);
 int  keyboard_buffer_is_empty(void);
@@ -68,13 +121,13 @@ void exception_handler_c(registers_t* regs) {
     print_string("\r\nError Code: ");
     print_uint(regs->err_code);
     print_string("\r\nLoi tai EIP: 0x");
-    print_uint(regs->eip);
+    print_hex(regs->eip);
     
     if (regs->int_no == 14) {
         uint32_t cr2;
         asm volatile("mov %%cr2, %0" : "=r"(cr2));
         print_string("\r\nFault Address (CR2): 0x");
-        print_uint(cr2);
+        print_hex(cr2);
     }
     
     print_string("\r\nHe thong dung de bao ve phan cung.\r\n");
@@ -86,8 +139,9 @@ void irq0_handler_c(void) {
     timer_ticks++;
     task_update_sleep_ticks();
 
-    need_reschedule = 0;
-    schedule();
+    if (irq_nesting == 0) {
+        schedule();
+    }
 }
 void irq1_handler_c(void)
 {
@@ -127,6 +181,14 @@ void irq1_handler_c(void)
         0, '*', 0, ' '
     };
 
+    static int extended_key = 0;
+
+    if (scancode == 0xE0) {
+        extended_key = 1;
+        outb(0x20, 0x20);
+        return;
+    }
+
     if (scancode & 0x80)
     {
         unsigned char released_scancode = scancode & 0x7F;
@@ -135,6 +197,7 @@ void irq1_handler_c(void)
         } else if (released_scancode == 0x1D) {
             ctrl_pressed = 0;
         }
+        extended_key = 0;
     }
     else
     {
@@ -143,26 +206,42 @@ void irq1_handler_c(void)
         } else if (scancode == 0x1D) {
             ctrl_pressed = 1;
         } else {
-            if (scancode < (sizeof(scancode_to_ascii) / sizeof(scancode_to_ascii[0]))) {
-                char c = shift_pressed ? scancode_to_ascii_shift[scancode] : scancode_to_ascii[scancode];
-                if (c != 0) {
-                    if (ctrl_pressed) {
-                        if (c >= 'a' && c <= 'z') {
-                            c = c - 'a' + 1;
-                        } else if (c >= 'A' && c <= 'Z') {
-                            c = c - 'A' + 1;
+            char c = 0;
+            if (extended_key || scancode >= 0x48) {
+                if (scancode == 0x48) c = 0x11; // Up arrow
+                else if (scancode == 0x50) c = 0x12; // Down arrow
+                else if (scancode == 0x4B) c = 0x13; // Left arrow
+                else if (scancode == 0x4D) c = 0x14; // Right arrow
+            } else if (scancode < (sizeof(scancode_to_ascii) / sizeof(scancode_to_ascii[0]))) {
+                c = shift_pressed ? scancode_to_ascii_shift[scancode] : scancode_to_ascii[scancode];
+                if (ctrl_pressed && c != 0) {
+                    if (c >= 'a' && c <= 'z') c = c - 'a' + 1;
+                    else if (c >= 'A' && c <= 'Z') c = c - 'A' + 1;
+                }
+            }
+            extended_key = 0;
+
+            if (c != 0) {
+                // Ctrl+C (c == 3): Send SIGINT to running user tasks
+                if (c == 3) {
+                    extern pcb_t tasks[MAX_TASKS];
+                    for (int i = 2; i < MAX_TASKS; i++) {
+                        if (tasks[i].state != TASK_STATE_UNUSED && tasks[i].state != TASK_STATE_ZOMBIE) {
+                            if (tasks[i].privilege == 3 && strcmp(tasks[i].name, "shell") != 0) {
+                                sys_kill(tasks[i].id, SIGINT);
+                            }
                         }
                     }
+                }
 
-                    int next_head = (keyboard_buffer_head + 1) % KEYBOARD_BUFFER_SIZE;
-                    if (next_head != keyboard_buffer_tail) {
-                        keyboard_ring_buffer[keyboard_buffer_head] = c;
-                        keyboard_buffer_head = next_head;
-                        extern pcb_t tasks[MAX_TASKS];
-                        for (int i = 0; i < MAX_TASKS; i++) {
-                            if (tasks[i].state == TASK_STATE_WAIT_KEY) {
-                                tasks[i].state = TASK_STATE_READY;
-                            }
+                int next_head = (keyboard_buffer_head + 1) % KEYBOARD_BUFFER_SIZE;
+                if (next_head != keyboard_buffer_tail) {
+                    keyboard_ring_buffer[keyboard_buffer_head] = c;
+                    keyboard_buffer_head = next_head;
+                    extern pcb_t tasks[MAX_TASKS];
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (tasks[i].state == TASK_STATE_WAIT_KEY) {
+                            tasks[i].state = TASK_STATE_READY;
                         }
                     }
                 }
@@ -200,8 +279,6 @@ static void sys_clear(registers_t* regs) {
 }
 
 static void sys_create(registers_t* regs) {
-    print_string((const char*)regs->ebx);
-    print_string(")\r\n");
     regs->eax = (uint32_t)vfs_create((const char*)regs->ebx);
 }
 
@@ -228,6 +305,12 @@ static void sys_sleep(registers_t* regs) {
 extern int sys_exec(const char* filename, registers_t* regs);
 extern int sys_fork(registers_t* regs);
 extern void sys_exit(void);
+extern void sys_exit_code(int code);
+extern int sys_waitpid(int pid, int* status, int options);
+extern int sys_kill(int pid, int sig);
+extern int sys_getpid(void);
+extern int sys_getppid(void);
+extern int sys_ps(char* buf, unsigned int max_len);
 extern int sys_sbrk(int increment);
 
 static void sys_exec_handler(registers_t* regs) {
@@ -239,7 +322,7 @@ static void sys_fork_handler(registers_t* regs) {
 }
 
 static void sys_exit_handler(registers_t* regs) {
-    sys_exit();
+    sys_exit_code((int)regs->ebx);
 }
 
 static void sys_sbrk_handler(registers_t* regs) {
@@ -279,6 +362,57 @@ static void sys_mkdir(registers_t* regs) {
     regs->eax = (uint32_t)vfs_mkdir(path);
 }
 
+static void sys_waitpid_handler(registers_t* regs) {
+    regs->eax = (uint32_t)sys_waitpid((int)regs->ebx, (int*)regs->ecx, (int)regs->edx);
+}
+
+static void sys_kill_handler(registers_t* regs) {
+    regs->eax = (uint32_t)sys_kill((int)regs->ebx, (int)regs->ecx);
+}
+
+static void sys_getpid_handler(registers_t* regs) {
+    regs->eax = (uint32_t)sys_getpid();
+}
+
+static void sys_getppid_handler(registers_t* regs) {
+    regs->eax = (uint32_t)sys_getppid();
+}
+
+static void sys_ps_handler(registers_t* regs) {
+    regs->eax = (uint32_t)sys_ps((char*)regs->ebx, regs->ecx);
+}
+
+static void sys_link_handler(registers_t* regs) {
+    const char* oldpath = (const char*)regs->ebx;
+    const char* newpath = (const char*)regs->ecx;
+    regs->eax = (uint32_t)vfs_link(oldpath, newpath);
+}
+
+static void sys_symlink_handler(registers_t* regs) {
+    const char* target = (const char*)regs->ebx;
+    const char* linkpath = (const char*)regs->ecx;
+    regs->eax = (uint32_t)vfs_symlink(target, linkpath);
+}
+
+static void sys_readlink_handler(registers_t* regs) {
+    const char* path = (const char*)regs->ebx;
+    char* buf = (char*)regs->ecx;
+    unsigned int max_len = regs->edx;
+    regs->eax = (uint32_t)vfs_readlink(path, buf, max_len);
+}
+
+static void sys_chmod_handler(registers_t* regs) {
+    const char* path = (const char*)regs->ebx;
+    uint16_t mode = (uint16_t)regs->ecx;
+    regs->eax = (uint32_t)vfs_chmod(path, mode);
+}
+
+static void sys_stat_handler(registers_t* regs) {
+    const char* path = (const char*)regs->ebx;
+    vfs_stat_t* st = (vfs_stat_t*)regs->ecx;
+    regs->eax = (uint32_t)vfs_stat_full(path, st);
+}
+
 static syscall_handler_t syscall_table[256];
 
 void init_syscalls(void) {
@@ -304,6 +438,16 @@ void init_syscalls(void) {
     syscall_table[18] = sys_chdir;
     syscall_table[19] = sys_getcwd;
     syscall_table[20] = sys_mkdir;
+    syscall_table[21] = sys_waitpid_handler;
+    syscall_table[22] = sys_kill_handler;
+    syscall_table[23] = sys_getpid_handler;
+    syscall_table[24] = sys_getppid_handler;
+    syscall_table[25] = sys_ps_handler;
+    syscall_table[26] = sys_link_handler;
+    syscall_table[27] = sys_symlink_handler;
+    syscall_table[28] = sys_readlink_handler;
+    syscall_table[29] = sys_chmod_handler;
+    syscall_table[30] = sys_stat_handler;
 }
 
 void syscall_handler_c(registers_t* regs) {
@@ -366,8 +510,22 @@ void init_interrupts() {
     idt_set_gate(13, (unsigned int)isr13_handler_asm, 0x08, 0x8E);
     idt_set_gate(14, (unsigned int)isr14_handler_asm, 0x08, 0x8E);
     
-    idt_set_gate(32, (unsigned int)irq0_handler_asm, 0x08, 0x8E); /* Interrupt Gate */
-    idt_set_gate(33, (unsigned int)irq1_handler_asm, 0x08, 0x8E); /* Interrupt Gate */
+    idt_set_gate(32, (unsigned int)irq0_handler_asm, 0x08, 0x8E); /* Timer */
+    idt_set_gate(33, (unsigned int)irq1_handler_asm, 0x08, 0x8E); /* Keyboard */
+    idt_set_gate(34, (unsigned int)irq2_handler_asm, 0x08, 0x8E);
+    idt_set_gate(35, (unsigned int)irq3_handler_asm, 0x08, 0x8E);
+    idt_set_gate(36, (unsigned int)irq4_handler_asm, 0x08, 0x8E);
+    idt_set_gate(37, (unsigned int)irq5_handler_asm, 0x08, 0x8E);
+    idt_set_gate(38, (unsigned int)irq6_handler_asm, 0x08, 0x8E);
+    idt_set_gate(39, (unsigned int)irq7_handler_asm, 0x08, 0x8E);
+    idt_set_gate(40, (unsigned int)irq8_handler_asm, 0x08, 0x8E);
+    idt_set_gate(41, (unsigned int)irq9_handler_asm, 0x08, 0x8E);
+    idt_set_gate(42, (unsigned int)irq10_handler_asm, 0x08, 0x8E);
+    idt_set_gate(43, (unsigned int)irq11_handler_asm, 0x08, 0x8E);
+    idt_set_gate(44, (unsigned int)irq12_handler_asm, 0x08, 0x8E);
+    idt_set_gate(45, (unsigned int)irq13_handler_asm, 0x08, 0x8E);
+    idt_set_gate(46, (unsigned int)irq14_handler_asm, 0x08, 0x8E);
+    idt_set_gate(47, (unsigned int)irq15_handler_asm, 0x08, 0x8E);
 
     idt_set_gate(128, (unsigned int)syscall_handler_asm, 0x08, 0xEE);
 

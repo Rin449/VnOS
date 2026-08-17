@@ -10,9 +10,10 @@ MAX_FILES = 16
 
 TYPE_FILE = 1
 TYPE_DIR = 2
+TYPE_SYMLINK = 3
 
-def pack_inode(is_used, type_val, size, start_lba):
-    return struct.pack('<BBHII20s', is_used, type_val, 0, size, start_lba, b'\x00'*20)
+def pack_inode(is_used, type_val, size, start_lba, mode=0o755, nlink=1):
+    return struct.pack('<BBHIIHH8s8s', is_used, type_val, mode, size, start_lba, nlink, 64, b'\x00'*8, b'\x00'*8)
 
 def pack_dentry(name, inode_id):
     name_bytes = name.encode('ascii')[:27]
@@ -41,15 +42,15 @@ def main():
     # Construct inodes
     inodes = [b'\x00' * 32] * MAX_FILES
     
-    inodes[0] = pack_inode(1, TYPE_DIR, 64, DATA_BASE_LBA)
+    inodes[0] = pack_inode(1, TYPE_DIR, 64, DATA_BASE_LBA, mode=0o755, nlink=2)
     
-    inodes[1] = pack_inode(1, TYPE_DIR, 64, DATA_BASE_LBA + 1 * SECTORS_PER_FILE)
+    inodes[1] = pack_inode(1, TYPE_DIR, 64, DATA_BASE_LBA + 1 * SECTORS_PER_FILE, mode=0o755, nlink=2)
     
-    inodes[2] = pack_inode(1, TYPE_DIR, 0, DATA_BASE_LBA + 2 * SECTORS_PER_FILE)
+    inodes[2] = pack_inode(1, TYPE_DIR, 0, DATA_BASE_LBA + 2 * SECTORS_PER_FILE, mode=0o755, nlink=2)
     
-    inodes[3] = pack_inode(1, TYPE_FILE, len(hello_data), DATA_BASE_LBA + 3 * SECTORS_PER_FILE)
+    inodes[3] = pack_inode(1, TYPE_FILE, len(hello_data), DATA_BASE_LBA + 3 * SECTORS_PER_FILE, mode=0o755, nlink=1)
     
-    inodes[4] = pack_inode(1, TYPE_FILE, len(test_data), DATA_BASE_LBA + 4 * SECTORS_PER_FILE)
+    inodes[4] = pack_inode(1, TYPE_FILE, len(test_data), DATA_BASE_LBA + 4 * SECTORS_PER_FILE, mode=0o755, nlink=1)
     
     root_data = pack_dentry("bin", 1) + pack_dentry("home", 2)
     # Pad to sector size

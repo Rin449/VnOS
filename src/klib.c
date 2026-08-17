@@ -78,3 +78,19 @@ char* strcat(char* dest, const char* src) {
     while ((*d++ = *src++));
     return dest;
 }
+
+void print_hex(unsigned int n) {
+    static const char hex_digits[] = "0123456789ABCDEF";
+    char buf[9];
+    buf[8] = '\0';
+    if (n == 0) {
+        print_string("0");
+        return;
+    }
+    int i = 8;
+    while (n > 0 && i > 0) {
+        buf[--i] = hex_digits[n & 0x0F];
+        n >>= 4;
+    }
+    print_string(buf + i);
+}

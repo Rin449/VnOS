@@ -45,6 +45,13 @@ char* strncpy(char* dest, const char* src, unsigned int n) {
     return dest;
 }
 
+char* strcat(char* dest, const char* src) {
+    char* d = dest;
+    while (*d) d++;
+    while ((*d++ = *src++));
+    return dest;
+}
+
 /* User Memory Allocator (malloc/free) */
 
 typedef struct malloc_header {
@@ -206,6 +213,68 @@ int close(int fd) {
     
     user_fds[fd].is_used = 0;
     return 0;
+}
+
+int lseek(int fd, int offset, int whence) {
+    init_fds();
+    if (fd < 3 || fd >= 16 || !user_fds[fd].is_used) return -1;
+
+    int new_offset;
+    if (whence == 0 /* SEEK_SET */) {
+        new_offset = offset;
+    } else if (whence == 1 /* SEEK_CUR */) {
+        new_offset = (int)user_fds[fd].offset + offset;
+    } else if (whence == 2 /* SEEK_END */) {
+        static char tmp_buf[1];
+        int file_size = user_read(user_fds[fd].filename, tmp_buf, 0);
+        if (file_size < 0) file_size = 0;
+        new_offset = file_size + offset;
+    } else {
+        return -1;
+    }
+
+    if (new_offset < 0) new_offset = 0;
+    user_fds[fd].offset = (unsigned int)new_offset;
+    return new_offset;
+}
+
+int fstat(int fd, stat_t* st) {
+    init_fds();
+    if (fd < 0 || fd >= 16 || !user_fds[fd].is_used || !st) return -1;
+    if (fd < 3) {
+        st->st_ino = fd;
+        st->st_mode = 0666;
+        st->st_nlink = 1;
+        st->st_size = 0;
+        st->st_type = 1;
+        return 0;
+    }
+    return user_stat(user_fds[fd].filename, (void*)st);
+}
+
+int stat(const char* path, stat_t* st) {
+    if (!path || !st) return -1;
+    return user_stat(path, (void*)st);
+}
+
+int unlink(const char* path) {
+    return user_delete(path);
+}
+
+int link(const char* oldpath, const char* newpath) {
+    return user_link(oldpath, newpath);
+}
+
+int symlink(const char* target, const char* linkpath) {
+    return user_symlink(target, linkpath);
+}
+
+int readlink(const char* path, char* buf, unsigned int bufsize) {
+    return user_readlink(path, buf, bufsize);
+}
+
+int chmod(const char* path, unsigned short mode) {
+    return user_chmod(path, (unsigned short)mode);
 }
 
 int read(int fd, void* buf, unsigned int count) {

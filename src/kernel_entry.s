@@ -2,6 +2,20 @@
 global _start
 global irq0_handler_asm
 global irq1_handler_asm
+global irq2_handler_asm
+global irq3_handler_asm
+global irq4_handler_asm
+global irq5_handler_asm
+global irq6_handler_asm
+global irq7_handler_asm
+global irq8_handler_asm
+global irq9_handler_asm
+global irq10_handler_asm
+global irq11_handler_asm
+global irq12_handler_asm
+global irq13_handler_asm
+global irq14_handler_asm
+global irq15_handler_asm
 global isr0_handler_asm
 global isr6_handler_asm
 global isr13_handler_asm
@@ -18,6 +32,7 @@ extern exception_handler_c
 extern kernel_main
 extern irq0_handler_c
 extern irq1_handler_c
+extern irq_common_handler_c
 extern syscall_handler_c       
 extern user_mode_entry 
 extern set_tss_stack 
@@ -67,7 +82,14 @@ syscall_handler_asm:
     add esp, 4
     cli                     ; Tat ngat khi chuan bi restore + iretd
 
+    mov ax, [esp + 44]      ; Check saved CS selector
+    cmp ax, 0x08
+    je .sys_kernel_seg
     mov ax, 0x23
+    jmp .sys_set_seg
+.sys_kernel_seg:
+    mov ax, 0x10
+.sys_set_seg:
     mov ds, ax
     mov es, ax
     mov fs, ax
@@ -93,7 +115,7 @@ switch_to_user_mode:
 
     pushf
     pop eax
-    or eax, 0x200           ; Enable interrupts
+    or eax, 0x3200           ; Enable interrupts (0x200) + IOPL 3 (0x3000)
     push eax
 
     push 0x1B
@@ -114,10 +136,10 @@ switch_to:
     mov esp, [edx + 4]
 
     ; Switch page directory
-    mov ecx, [edx + 68]     ; ecx = next->cr3
+    mov ecx, [edx + 36]     ; ecx = next->cr3 (offset 36 in pcb_t)
     mov cr3, ecx
 
-    mov ecx, [edx + 12]     ; ecx = next->kstack_top
+    mov ecx, [edx + 12]     ; ecx = next->kstack_top (offset 12 in pcb_t)
     push ecx
     call set_tss_stack
     add esp, 4
@@ -131,7 +153,14 @@ switch_to:
 
 fork_child_restore:
     cli
+    mov ax, [esp + 44]      ; Check saved CS selector
+    cmp ax, 0x08
+    je .kernel_segments
     mov ax, 0x23
+    jmp .set_segments
+.kernel_segments:
+    mov ax, 0x10
+.set_segments:
     mov ds, ax
     mov es, ax
     mov fs, ax
@@ -183,6 +212,8 @@ irq0_handler_asm:
     mov ax, 0x10        ; Kernel Data Segment
     mov ds, ax
     mov es, ax
+    mov fs, ax
+    mov gs, ax
 
     call irq0_handler_c
 
@@ -203,6 +234,8 @@ irq1_handler_asm:
     mov ax, 0x10        ; Kernel Data Segment
     mov ds, ax
     mov es, ax
+    mov fs, ax
+    mov gs, ax
 
     call irq1_handler_c
 
@@ -212,3 +245,44 @@ irq1_handler_asm:
     pop ds
     popa
     iretd
+
+%macro IRQ_STUB 1
+irq%1_handler_asm:
+    pusha
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    push %1
+    call irq_common_handler_c
+    add esp, 4
+
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popa
+    iretd
+%endmacro
+
+IRQ_STUB 2
+IRQ_STUB 3
+IRQ_STUB 4
+IRQ_STUB 5
+IRQ_STUB 6
+IRQ_STUB 7
+IRQ_STUB 8
+IRQ_STUB 9
+IRQ_STUB 10
+IRQ_STUB 11
+IRQ_STUB 12
+IRQ_STUB 13
+IRQ_STUB 14
+IRQ_STUB 15

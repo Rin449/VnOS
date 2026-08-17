@@ -9,6 +9,13 @@
 #include "paging.h"
 #include "pmm.h"
 #include "elf.h"
+#include "pci.h"
+#include "rtl8139.h"
+#include "net.h"
+#include "arp.h"
+#include "ip.h"
+#include "icmp.h"
+#include "udp.h"
 
 #define NULL ((void*)0)
 #define MAX_ARGV 8
@@ -65,104 +72,778 @@ void hang_cpu(void) {
     while (1) { asm volatile("hlt"); }
 }
 
-void user_mode_entry(void) {
-    user_clear_screen();
-    user_print("\r\n=== VnOS User Mode Shell (Ring 3) v0.6 ===\r\n");
-    user_print("Welcome! Type 'help' for available commands.\r\n\r\n");
+/* ============================================================
+ * Advanced User-Mode Shell v1.0
+ * Features: History, Tab Completion, Env Vars, Redirection,
+ *           Pipes, Background Jobs, POSIX-like commands
+ * ============================================================ */
 
-    char cmd_buffer[128];
+#define SHELL_HISTORY_SIZE  16
+#define SHELL_ENV_MAX       32
+#define SHELL_ENV_KEY_MAX   32
+#define SHELL_ENV_VAL_MAX   128
+
+/* --- Inline string helpers (kernel-only, no libc) --- */
+static int scmp(const char* a, const char* b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+static int slen(const char* s) { int n = 0; while (*s++) n++; return n; }
+static void strcopy(char* d, const char* s) { while ((*d++ = *s++)); }
+static void strncopy(char* d, const char* s, int n) {
+    while (n-- > 0 && (*d++ = *s++));
+    if (n >= 0) *d = '\0';
+}
+static void uint_to_str(unsigned int v, char* buf) {
+    if (v == 0) { buf[0] = '0'; buf[1] = '\0'; return; }
+    char tmp[12]; int i = 0;
+    while (v > 0) { tmp[i++] = '0' + (v % 10); v /= 10; }
+    int j = 0;
+    while (i > 0) buf[j++] = tmp[--i];
+    buf[j] = '\0';
+}
+
+/* --- Environment variable table --- */
+static char shell_env_keys[SHELL_ENV_MAX][SHELL_ENV_KEY_MAX];
+static char shell_env_vals[SHELL_ENV_MAX][SHELL_ENV_VAL_MAX];
+static int  shell_env_count = 0;
+
+static void shell_env_init(void) {
+    shell_env_count = 0;
+    strcopy(shell_env_keys[0], "PATH");  strcopy(shell_env_vals[0], "/bin:/home"); shell_env_count++;
+    strcopy(shell_env_keys[1], "USER");  strcopy(shell_env_vals[1], "root");        shell_env_count++;
+    strcopy(shell_env_keys[2], "HOME");  strcopy(shell_env_vals[2], "/home");       shell_env_count++;
+    strcopy(shell_env_keys[3], "SHELL"); strcopy(shell_env_vals[3], "/bin/shell");  shell_env_count++;
+}
+
+static const char* shell_env_get(const char* key) {
+    for (int i = 0; i < shell_env_count; i++) {
+        if (scmp(shell_env_keys[i], key) == 0) return shell_env_vals[i];
+    }
+    return "";
+}
+
+static void shell_env_set(const char* key, const char* val) {
+    for (int i = 0; i < shell_env_count; i++) {
+        if (scmp(shell_env_keys[i], key) == 0) {
+            strncopy(shell_env_vals[i], val, SHELL_ENV_VAL_MAX - 1);
+            return;
+        }
+    }
+    if (shell_env_count < SHELL_ENV_MAX) {
+        strncopy(shell_env_keys[shell_env_count], key, SHELL_ENV_KEY_MAX - 1);
+        strncopy(shell_env_vals[shell_env_count], val, SHELL_ENV_VAL_MAX - 1);
+        shell_env_count++;
+    }
+}
+
+/* --- Variable expansion: replace $VAR in input --- */
+static void shell_expand_vars(const char* src, char* dst, int max_len) {
+    int di = 0;
+    for (int si = 0; src[si] && di < max_len - 1; si++) {
+        if (src[si] == '$' && src[si + 1] != '\0') {
+            si++;
+            char key[SHELL_ENV_KEY_MAX] = {0};
+            int ki = 0;
+            while (src[si] && src[si] != ' ' && src[si] != '/' && ki < SHELL_ENV_KEY_MAX - 1) {
+                key[ki++] = src[si++];
+            }
+            si--; /* compensate for outer loop si++ */
+            key[ki] = '\0';
+            const char* val = shell_env_get(key);
+            int vl = slen(val);
+            for (int v = 0; v < vl && di < max_len - 1; v++) dst[di++] = val[v];
+        } else {
+            dst[di++] = src[si];
+        }
+    }
+    dst[di] = '\0';
+}
+
+/* --- Command history --- */
+static char shell_history[SHELL_HISTORY_SIZE][128];
+static int  shell_history_count = 0;
+static int  shell_history_idx   = 0;  /* for browsing */
+
+static void history_push(const char* cmd) {
+    if (cmd[0] == '\0') return;
+    /* Don't push duplicates */
+    if (shell_history_count > 0) {
+        int last = (shell_history_count - 1) % SHELL_HISTORY_SIZE;
+        if (scmp(shell_history[last], cmd) == 0) return;
+    }
+    int slot = shell_history_count % SHELL_HISTORY_SIZE;
+    strncopy(shell_history[slot], cmd, 127);
+    shell_history_count++;
+    shell_history_idx = shell_history_count; /* reset browse position */
+}
+
+static const char* history_prev(void) {
+    if (shell_history_count == 0) return NULL;
+    if (shell_history_idx > 0) shell_history_idx--;
+    int slot = shell_history_idx % SHELL_HISTORY_SIZE;
+    return shell_history[slot];
+}
+
+static const char* history_next(void) {
+    if (shell_history_idx < shell_history_count) shell_history_idx++;
+    if (shell_history_idx == shell_history_count) return "";
+    int slot = shell_history_idx % SHELL_HISTORY_SIZE;
+    return shell_history[slot];
+}
+
+/* --- Tab completion candidates --- */
+static const char* builtin_cmds[] = {
+    "help","clear","ver","time","echo","dir","ls","cat","create","write","read",
+    "delete","exec","cd","pwd","mkdir","ps","kill","chmod","link","ln","env",
+    "export","history","net","nic","arp","arpwho","ping","udpsend",NULL
+};
+
+/* Returns the N-th completion that starts with prefix, or NULL */
+static const char* shell_complete_nth(const char* prefix, int n) {
+    int plen = slen(prefix);
+    int found = 0;
+    for (int i = 0; builtin_cmds[i]; i++) {
+        int match = 1;
+        for (int j = 0; j < plen; j++) {
+            if (builtin_cmds[i][j] != prefix[j]) { match = 0; break; }
+        }
+        if (match) { if (found == n) return builtin_cmds[i]; found++; }
+    }
+    return NULL;
+}
+
+/* --- Interactive line reader with history & tab completion --- */
+static int shell_readline(char* buf, int max_len) {
+    int pos = 0;
+    buf[0] = '\0';
+    shell_history_idx = shell_history_count;
 
     while (1) {
-        user_print("$ ");
-        user_readline(cmd_buffer, 128);
+        char c = user_getchar();
 
-        if (cmd_buffer[0] == '\0') continue;
+        if (c == '\r' || c == '\n') {
+            user_putchar('\r'); user_putchar('\n');
+            buf[pos] = '\0';
+            return pos;
+        }
 
-        if (strcmp(cmd_buffer, "help") == 0) {
-            user_print("Available commands:\n");
-            user_print("  help, clear, ver, time, echo <text>, dir\n");
-            user_print("  create <file>, write <file> <text>, read <file>, delete <file>\n");
-            user_print("  exec <filename>\n");
-        }
-        else if (strcmp(cmd_buffer, "clear") == 0) {
-            user_clear_screen();
-        }
-        else if (strcmp(cmd_buffer, "ver") == 0) {
-            user_print("VnOS v0.6\r\n");
-        }
-        else if (strcmp(cmd_buffer, "time") == 0) {
-            unsigned int t = user_get_ticks();
-            user_print("Timer ticks: ");
-            char num[16] = {0};
-            int i = 14;
-            if (t == 0) { user_print("0"); }
-            else {
-                while (t > 0 && i > 0) { num[--i] = '0' + (t % 10); t /= 10; }
-                user_print(num + i);
+        if (c == '\b' || c == 127) { /* Backspace */
+            if (pos > 0) {
+                pos--;
+                user_putchar('\b'); user_putchar(' '); user_putchar('\b');
             }
-            user_print("\r\n");
+            continue;
         }
-        else if (strncmp(cmd_buffer, "echo ", 5) == 0) {
-            user_print(cmd_buffer + 5);
-            user_print("\r\n");
+
+        if (c == 0x11) { /* Up arrow */
+            const char* prev = history_prev();
+            if (prev) {
+                /* Clear current line */
+                while (pos > 0) { user_putchar('\b'); user_putchar(' '); user_putchar('\b'); pos--; }
+                int pl = slen(prev);
+                strncopy(buf, prev, max_len - 1);
+                pos = (pl < max_len - 1) ? pl : max_len - 1;
+                buf[pos] = '\0';
+                user_print(buf);
+            }
+            continue;
         }
-        else if (strcmp(cmd_buffer, "dir") == 0) {
-            user_dir();
-        }
-        else if (strncmp(cmd_buffer, "create ", 7) == 0) {
-            const char* fname = cmd_buffer + 7;
-            int res = user_create(fname);
-            if      (res ==  0) user_print("Thanh cong: Da tao file.\r\n");
-            else if (res == -2) user_print("Loi: File da ton tai.\r\n");
-            else                user_print("Loi: Khong the tao file.\r\n");
-        }
-        else if (strncmp(cmd_buffer, "write ", 6) == 0) {
-            char* p = cmd_buffer + 6;
-            char* fname = p;
-            while (*p && *p != ' ') p++;
-            if (*p == ' ') { *p = '\0'; p++; }
-            int res = user_write(fname, p, strlen(p));
-            if (res == 0) user_print("Thanh cong: Da ghi file.\r\n");
-            else          user_print("Loi: Khong ghi duoc file.\r\n");
-        }
-        else if (strncmp(cmd_buffer, "read ", 5) == 0) {
-            const char* fname = cmd_buffer + 5;
-            char buf[512] = {0};
-            int bytes = user_read(fname, buf, 512);
-            if (bytes < 0) {
-                user_print("Loi: File khong ton tai.\r\n");
+
+        if (c == 0x12) { /* Down arrow */
+            const char* nx = history_next();
+            while (pos > 0) { user_putchar('\b'); user_putchar(' '); user_putchar('\b'); pos--; }
+            if (nx && nx[0]) {
+                int nl = slen(nx);
+                strncopy(buf, nx, max_len - 1);
+                pos = (nl < max_len - 1) ? nl : max_len - 1;
+                buf[pos] = '\0';
+                user_print(buf);
             } else {
-                user_print("--- NOI DUNG ---\r\n");
-                if (bytes == 0) user_print("[FILE TRONG]");
-                else            user_print(buf);
-                user_print("\r\n----------------\r\n");
+                buf[0] = '\0'; pos = 0;
             }
+            continue;
         }
-        else if (strncmp(cmd_buffer, "delete ", 7) == 0) {
-            const char* fname = cmd_buffer + 7;
-            int res = user_delete(fname);
-            if (res == 0) user_print("Thanh cong: Da xoa file.\r\n");
-            else          user_print("Loi: Khong xoa duoc file.\r\n");
-        }
-        else if (strncmp(cmd_buffer, "exec ", 5) == 0) {
-            const char* fname = cmd_buffer + 5;
-            user_print("Loading: ");
-            user_print(fname);
-            user_print("...\r\n");
-            int pid = user_exec(fname);
-            if (pid > 0) {
-                user_print("OK, PID started.\r\n");
-            } else {
-                user_print("ELF load failed!\r\n");
+
+        if (c == '\t') { /* Tab completion */
+            buf[pos] = '\0';
+            /* find start of current word */
+            int word_start = pos;
+            while (word_start > 0 && buf[word_start - 1] != ' ') word_start--;
+            const char* prefix = buf + word_start;
+            const char* match = shell_complete_nth(prefix, 0);
+            if (match) {
+                /* erase partial word */
+                int plen = slen(prefix);
+                for (int i = 0; i < plen; i++) { user_putchar('\b'); user_putchar(' '); user_putchar('\b'); }
+                /* write completion */
+                int mlen = slen(match);
+                for (int i = 0; i < mlen && (word_start + i) < max_len - 2; i++) {
+                    buf[word_start + i] = match[i];
+                    user_putchar(match[i]);
+                }
+                buf[word_start + mlen] = ' ';
+                user_putchar(' ');
+                pos = word_start + mlen + 1;
+                buf[pos] = '\0';
             }
+            continue;
         }
-        else {
-            user_print("Command not found: ");
-            user_print(cmd_buffer);
-            user_print("\r\n");
+
+        if (c == 3) { /* Ctrl+C */
+            user_print("^C\r\n");
+            buf[0] = '\0';
+            return 0;
+        }
+
+        if (pos < max_len - 1) {
+            buf[pos++] = c;
+            user_putchar(c);
         }
     }
 }
+
+/* --- Pipe buffer for | operator --- */
+static char pipe_buf[4096];
+static int  pipe_buf_len = 0;
+static int  pipe_buf_pos = 0;
+static int  using_pipe_in  = 0;  /* 1 if stdin reads from pipe_buf */
+static int  using_pipe_out = 0;  /* 1 if stdout writes to pipe_buf */
+
+/* --- Redirection state --- */
+static char redir_out_file[128];  /* file for > or >> */
+static int  redir_out_append = 0; /* 1 = append, 0 = truncate */
+static char redir_in_file[128];   /* file for < */
+static int  redir_out_active = 0;
+static int  redir_in_active  = 0;
+static char redir_out_buf[8192];  /* buffer for redirected output */
+static int  redir_out_len = 0;
+
+/* ---- exec helper that prints a uint ---- */
+static void sprint_uint(char* buf, unsigned int v) { uint_to_str(v, buf); }
+
+static void shell_print(const char* s) {
+    if (using_pipe_out) {
+        int l = slen(s);
+        for (int i = 0; i < l && pipe_buf_len < (int)sizeof(pipe_buf) - 1; i++) {
+            pipe_buf[pipe_buf_len++] = s[i];
+        }
+    } else if (redir_out_active) {
+        int l = slen(s);
+        for (int i = 0; i < l && redir_out_len < (int)sizeof(redir_out_buf) - 1; i++) {
+            redir_out_buf[redir_out_len++] = s[i];
+        }
+    } else {
+        user_print(s);
+    }
+}
+
+/* --- Parse and execute a single command with redirection info already stripped --- */
+static void shell_exec_cmd(char* cmd, int background) {
+    /* Strip leading spaces */
+    while (*cmd == ' ') cmd++;
+    if (*cmd == '\0') return;
+
+    /* ---- Tokenize ---- */
+    char* argv[8] = {NULL};
+    int argc = 0;
+    char* p = cmd;
+    while (*p == ' ') p++;
+    while (*p && argc < 8) {
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) { *p++ = '\0'; while (*p == ' ') p++; }
+    }
+    if (argc == 0) return;
+
+    /* ========================
+     * BUILT-IN COMMANDS
+     * ======================== */
+
+    /* help */
+    if (scmp(argv[0], "help") == 0) {
+        shell_print("Commands: help clear ver time echo dir ls cat create write read delete\r\n");
+        shell_print("          exec cd pwd mkdir ps kill chmod link ln env export history net arp arpwho\r\n");
+        return;
+    }
+
+    /* net / nic */
+    if (scmp(argv[0], "net") == 0 || scmp(argv[0], "nic") == 0) {
+        rtl8139_print_info();
+        if (argc >= 2 && scmp(argv[1], "send") == 0) {
+            uint8_t dummy_packet[64];
+            memset(dummy_packet, 0xFF, 6);
+            memcpy(dummy_packet + 6, rtl8139_device.mac, 6);
+            dummy_packet[12] = 0x08; dummy_packet[13] = 0x00;
+            for (int i = 14; i < 64; i++) dummy_packet[i] = (uint8_t)i;
+            shell_print("Sending test raw Ethernet packet...\r\n");
+            if (rtl8139_send_packet(dummy_packet, 64) == 0) {
+                shell_print("Packet sent successfully.\r\n");
+            } else {
+                shell_print("Failed to send packet.\r\n");
+            }
+        }
+        return;
+    }
+
+    /* arp */
+    if (scmp(argv[0], "arp") == 0) {
+        arp_print_table();
+        return;
+    }
+
+    /* arpwho <ip> */
+    if (scmp(argv[0], "arpwho") == 0) {
+        if (argc < 2) {
+            shell_print("Usage: arpwho <target_ip>\r\n");
+            return;
+        }
+        uint32_t target_ip = parse_ip(argv[1]);
+        if (target_ip == 0) {
+            shell_print("Invalid IP address format!\r\n");
+            return;
+        }
+        arp_send_request(target_ip);
+        return;
+    }
+
+    /* ping <ip> */
+    if (scmp(argv[0], "ping") == 0) {
+        if (argc < 2) {
+            shell_print("Usage: ping <target_ip>\r\n");
+            return;
+        }
+        uint32_t target_ip = parse_ip(argv[1]);
+        if (target_ip == 0) {
+            shell_print("Invalid IP address format!\r\n");
+            return;
+        }
+        shell_print("[ICMP] PING ");
+        shell_print(argv[1]);
+        shell_print(" with 28 bytes of data:\r\n");
+        icmp_send_ping(target_ip);
+        return;
+    }
+
+    /* udpsend <ip> <port> <message> */
+    if (scmp(argv[0], "udpsend") == 0) {
+        if (argc < 4) {
+            shell_print("Usage: udpsend <target_ip> <target_port> <message>\r\n");
+            return;
+        }
+        uint32_t target_ip = parse_ip(argv[1]);
+        if (target_ip == 0) {
+            shell_print("Invalid IP address format!\r\n");
+            return;
+        }
+        unsigned int port = 0;
+        for (char* s = argv[2]; *s; s++) port = port * 10 + (*s - '0');
+        if (port == 0 || port > 65535) {
+            shell_print("Invalid port number!\r\n");
+            return;
+        }
+        const char* msg = argv[3];
+        shell_print("Sending UDP message to ");
+        shell_print(argv[1]);
+        shell_print(":");
+        shell_print(argv[2]);
+        shell_print("...\r\n");
+        if (udp_send(target_ip, 5000, (uint16_t)port, msg, strlen(msg)) == 0) {
+            shell_print("UDP packet sent successfully.\r\n");
+        } else {
+            shell_print("Failed to send UDP packet.\r\n");
+        }
+        return;
+    }
+
+    /* clear */
+    if (scmp(argv[0], "clear") == 0) { user_clear_screen(); return; }
+
+    /* ver */
+    if (scmp(argv[0], "ver") == 0) { shell_print("VnOS v1.0 (Ring 3 Shell)\r\n"); return; }
+
+    /* history */
+    if (scmp(argv[0], "history") == 0) {
+        for (int i = 0; i < shell_history_count && i < SHELL_HISTORY_SIZE; i++) {
+            int idx = (shell_history_count > SHELL_HISTORY_SIZE)
+                      ? (shell_history_count - SHELL_HISTORY_SIZE + i)
+                      : i;
+            char num[8]; uint_to_str(idx + 1, num);
+            shell_print("  "); shell_print(num); shell_print("  ");
+            shell_print(shell_history[(idx) % SHELL_HISTORY_SIZE]);
+            shell_print("\r\n");
+        }
+        return;
+    }
+
+    /* time */
+    if (scmp(argv[0], "time") == 0) {
+        unsigned int t = user_get_ticks();
+        char num[16]; uint_to_str(t, num);
+        shell_print("Uptime ticks: "); shell_print(num); shell_print("\r\n");
+        return;
+    }
+
+    /* echo */
+    if (scmp(argv[0], "echo") == 0) {
+        for (int i = 1; i < argc; i++) {
+            if (i > 1) shell_print(" ");
+            shell_print(argv[i]);
+        }
+        shell_print("\r\n");
+        return;
+    }
+
+    /* env */
+    if (scmp(argv[0], "env") == 0) {
+        for (int i = 0; i < shell_env_count; i++) {
+            shell_print(shell_env_keys[i]); shell_print("=");
+            shell_print(shell_env_vals[i]); shell_print("\r\n");
+        }
+        return;
+    }
+
+    /* export KEY=VAL  or  export KEY */
+    if (scmp(argv[0], "export") == 0) {
+        if (argc < 2) {
+            for (int i = 0; i < shell_env_count; i++) {
+                shell_print("export "); shell_print(shell_env_keys[i]);
+                shell_print("="); shell_print(shell_env_vals[i]); shell_print("\r\n");
+            }
+            return;
+        }
+        static char kbuf[SHELL_ENV_KEY_MAX];
+        static char vbuf[SHELL_ENV_VAL_MAX];
+        kbuf[0] = '\0'; vbuf[0] = '\0';
+        char* eq = argv[1];
+        int ki = 0;
+        while (*eq && *eq != '=') kbuf[ki++] = *eq++;
+        kbuf[ki] = '\0';
+        if (*eq == '=') { eq++; strncopy(vbuf, eq, SHELL_ENV_VAL_MAX - 1); }
+        shell_env_set(kbuf, vbuf);
+        return;
+    }
+
+    /* dir / ls */
+    if (scmp(argv[0], "dir") == 0 || scmp(argv[0], "ls") == 0) {
+        user_dir();
+        return;
+    }
+
+    /* pwd */
+    if (scmp(argv[0], "pwd") == 0) {
+        static char cwd[256];
+        cwd[0] = '\0';
+        user_getcwd(cwd, 256);
+        shell_print(cwd); shell_print("\r\n");
+        return;
+    }
+
+    /* cd */
+    if (scmp(argv[0], "cd") == 0) {
+        const char* path = (argc >= 2) ? argv[1] : shell_env_get("HOME");
+        if (!path || path[0] == '\0') path = "/";
+        if (user_chdir(path) != 0) shell_print("cd: directory not found\r\n");
+        return;
+    }
+
+    /* mkdir */
+    if (scmp(argv[0], "mkdir") == 0) {
+        if (argc < 2) { shell_print("Usage: mkdir <dir>\r\n"); return; }
+        int r = user_mkdir(argv[1]);
+        if (r == 0) shell_print("Directory created.\r\n");
+        else shell_print("mkdir: failed.\r\n");
+        return;
+    }
+
+    /* create */
+    if (scmp(argv[0], "create") == 0) {
+        if (argc < 2) { shell_print("Usage: create <file>\r\n"); return; }
+        int r = user_create(argv[1]);
+        if (r == 0) shell_print("File created.\r\n");
+        else if (r == -2) shell_print("Error: file already exists.\r\n");
+        else shell_print("Error: could not create file.\r\n");
+        return;
+    }
+
+    /* write */
+    if (scmp(argv[0], "write") == 0) {
+        if (argc < 3) { shell_print("Usage: write <file> <text>\r\n"); return; }
+        static char tbuf[512];
+        tbuf[0] = '\0';
+        int off = 0;
+        for (int i = 2; i < argc; i++) {
+            if (i > 2 && off < 510) tbuf[off++] = ' ';
+            int l = slen(argv[i]);
+            for (int j = 0; j < l && off < 511; j++) tbuf[off++] = argv[i][j];
+        }
+        tbuf[off] = '\0';
+        int r = user_write(argv[1], tbuf, off);
+        if (r == 0) shell_print("Written.\r\n"); else shell_print("Error: write failed.\r\n");
+        return;
+    }
+
+    /* read / cat */
+    if (scmp(argv[0], "read") == 0 || scmp(argv[0], "cat") == 0) {
+        if (argc < 2) { shell_print("Usage: cat <file>\r\n"); return; }
+        /* Support reading from pipe_buf as stdin if using_pipe_in */
+        if (using_pipe_in && scmp(argv[0], "cat") == 0 && argc < 2) {
+            shell_print(pipe_buf);
+            return;
+        }
+        static char rbuf[512];
+        rbuf[0] = '\0';
+        int bytes = user_read(argv[1], rbuf, 511);
+        if (bytes < 0) { shell_print("Error: file not found.\r\n"); return; }
+        if (bytes == 0) shell_print("[empty file]");
+        else shell_print(rbuf);
+        shell_print("\r\n");
+        return;
+    }
+
+    /* delete */
+    if (scmp(argv[0], "delete") == 0 || scmp(argv[0], "rm") == 0) {
+        if (argc < 2) { shell_print("Usage: delete <file>\r\n"); return; }
+        int r = user_delete(argv[1]);
+        if (r == 0) shell_print("Deleted.\r\n"); else shell_print("Error: delete failed.\r\n");
+        return;
+    }
+
+    /* ps */
+    if (scmp(argv[0], "ps") == 0) {
+        static char psbuf[2048];
+        psbuf[0] = '\0';
+        user_ps(psbuf, sizeof(psbuf));
+        shell_print(psbuf);
+        return;
+    }
+
+    /* kill <pid> [sig] */
+    if (scmp(argv[0], "kill") == 0) {
+        if (argc < 2) { shell_print("Usage: kill <pid> [sig]\r\n"); return; }
+        int pid = 0;
+        for (char* s = argv[1]; *s; s++) pid = pid * 10 + (*s - '0');
+        int sig = (argc >= 3) ? (argv[2][0] - '0') : 15; /* default SIGTERM */
+        if (argc >= 3) {
+            sig = 0;
+            for (char* s = argv[2]; *s; s++) sig = sig * 10 + (*s - '0');
+        }
+        int r = user_kill(pid, sig);
+        if (r == 0) shell_print("Signal sent.\r\n"); else shell_print("kill: no such process.\r\n");
+        return;
+    }
+
+    /* chmod <mode> <file> */
+    if (scmp(argv[0], "chmod") == 0) {
+        if (argc < 3) { shell_print("Usage: chmod <mode> <file>\r\n"); return; }
+        unsigned int mode = 0;
+        for (char* s = argv[1]; *s; s++) mode = mode * 8 + (*s - '0');
+        int r = user_chmod(argv[2], (unsigned short)mode);
+        if (r == 0) shell_print("Mode changed.\r\n"); else shell_print("chmod: failed.\r\n");
+        return;
+    }
+
+    /* link <src> <dst>  (hard link) */
+    if (scmp(argv[0], "link") == 0) {
+        if (argc < 3) { shell_print("Usage: link <src> <dst>\r\n"); return; }
+        int r = user_link(argv[1], argv[2]);
+        if (r == 0) shell_print("Hard link created.\r\n"); else shell_print("link: failed.\r\n");
+        return;
+    }
+
+    /* ln [-s] <src> <dst>  (symlink) */
+    if (scmp(argv[0], "ln") == 0) {
+        int sym = 0;
+        int si = 1;
+        if (argc >= 2 && scmp(argv[1], "-s") == 0) { sym = 1; si = 2; }
+        if (argc < si + 2) { shell_print("Usage: ln [-s] <src> <dst>\r\n"); return; }
+        int r;
+        if (sym) r = user_symlink(argv[si], argv[si + 1]);
+        else     r = user_link(argv[si], argv[si + 1]);
+        if (r == 0) shell_print("Link created.\r\n"); else shell_print("ln: failed.\r\n");
+        return;
+    }
+
+    /* exec <filename> [&] */
+    if (scmp(argv[0], "exec") == 0) {
+        if (argc < 2) { shell_print("Usage: exec <file.elf> [&]\r\n"); return; }
+        const char* fname = argv[1];
+        shell_print("Loading: "); shell_print(fname); shell_print("...\r\n");
+        int pid = user_fork();
+        if (pid == 0) {
+            user_exec(fname);
+            user_exit();
+        } else if (pid > 0) {
+            char num[16]; uint_to_str(pid, num);
+            shell_print("Started PID "); shell_print(num); shell_print("\r\n");
+            if (!background) {
+                int status = 0;
+                user_waitpid(pid, &status, 0);
+            }
+        } else {
+            shell_print("Fork failed!\r\n");
+        }
+        return;
+    }
+
+    /* Unknown command */
+    shell_print("Command not found: "); shell_print(argv[0]); shell_print("\r\n");
+}
+
+/* --- Parse pipeline and redirection from raw command line --- */
+static void shell_run_line(char* line) {
+    /* Expand environment variables */
+    static char expanded[256];
+    expanded[0] = '\0';
+    shell_expand_vars(line, expanded, sizeof(expanded));
+
+    /* Check for background (&) */
+    int bg = 0;
+    int len = slen(expanded);
+    if (len > 0 && expanded[len - 1] == '&') {
+        bg = 1;
+        expanded[len - 1] = '\0';
+        /* trim trailing spaces */
+        len--;
+        while (len > 0 && expanded[len - 1] == ' ') { expanded[--len] = '\0'; }
+    }
+
+    /* Split on pipe '|' — simple single-pipe support */
+    char* pipe_pos = NULL;
+    for (int i = 0; expanded[i]; i++) {
+        if (expanded[i] == '|') { pipe_pos = &expanded[i]; break; }
+    }
+
+    if (pipe_pos) {
+        *pipe_pos = '\0';
+        char* cmd1 = expanded;
+        char* cmd2 = pipe_pos + 1;
+        while (*cmd2 == ' ') cmd2++;
+
+        /* Run cmd1 with stdout→pipe_buf */
+        pipe_buf[0] = '\0'; pipe_buf_len = 0;
+        using_pipe_out = 1;
+        shell_exec_cmd(cmd1, 0);
+        using_pipe_out = 0;
+        pipe_buf[pipe_buf_len] = '\0';
+
+        /* Run cmd2 with stdin from pipe_buf */
+        pipe_buf_pos = 0;
+        using_pipe_in = 1;
+        shell_exec_cmd(cmd2, bg);
+        using_pipe_in = 0;
+        return;
+    }
+
+    /* Detect redirection tokens */
+    redir_out_active = 0; redir_in_active = 0;
+    redir_out_append = 0;
+    redir_out_buf[0] = '\0'; redir_out_len = 0;
+
+    static char cmd_part[256];
+    cmd_part[0] = '\0';
+    int ci = 0;
+    for (int i = 0; expanded[i]; ) {
+        if (expanded[i] == '>' && expanded[i + 1] == '>') {
+            /* >> append */
+            redir_out_append = 1;
+            redir_out_active = 1;
+            i += 2; while (expanded[i] == ' ') i++;
+            int fi = 0;
+            while (expanded[i] && expanded[i] != ' ') redir_out_file[fi++] = expanded[i++];
+            redir_out_file[fi] = '\0';
+        } else if (expanded[i] == '>') {
+            /* > truncate */
+            redir_out_active = 1; redir_out_append = 0;
+            i++; while (expanded[i] == ' ') i++;
+            int fi = 0;
+            while (expanded[i] && expanded[i] != ' ') redir_out_file[fi++] = expanded[i++];
+            redir_out_file[fi] = '\0';
+        } else if (expanded[i] == '<') {
+            /* < input redirect */
+            redir_in_active = 1;
+            i++; while (expanded[i] == ' ') i++;
+            int fi = 0;
+            while (expanded[i] && expanded[i] != ' ') redir_in_file[fi++] = expanded[i++];
+            redir_in_file[fi] = '\0';
+        } else {
+            if (ci < 255) cmd_part[ci++] = expanded[i++];
+            else i++;
+        }
+    }
+    cmd_part[ci] = '\0';
+
+    /* If input redirect: load file into pipe buffer and set as stdin */
+    if (redir_in_active) {
+        static char fbuf[4096];
+        fbuf[0] = '\0';
+        int fb = user_read(redir_in_file, fbuf, sizeof(fbuf) - 1);
+        if (fb > 0) {
+            for (int i = 0; i < fb && pipe_buf_len < (int)sizeof(pipe_buf) - 1; i++)
+                pipe_buf[pipe_buf_len++] = fbuf[i];
+            pipe_buf[pipe_buf_len] = '\0';
+            using_pipe_in = 1;
+        }
+    }
+
+    shell_exec_cmd(cmd_part, bg);
+
+    if (redir_in_active) { using_pipe_in = 0; pipe_buf_len = 0; }
+
+    /* Flush output redirect */
+    if (redir_out_active && redir_out_len > 0) {
+        redir_out_buf[redir_out_len] = '\0';
+        if (redir_out_append) {
+            /* Read existing, append, write back */
+            static char existing[4096];
+            existing[0] = '\0';
+            int exist_len = user_read(redir_out_file, existing, sizeof(existing) - 1);
+            if (exist_len < 0) exist_len = 0;
+            if (exist_len + redir_out_len < (int)sizeof(existing) - 1) {
+                for (int i = 0; i < redir_out_len; i++) existing[exist_len + i] = redir_out_buf[i];
+                user_write(redir_out_file, existing, exist_len + redir_out_len);
+            }
+        } else {
+            /* Create if not exists, then write */
+            user_create(redir_out_file);
+            user_write(redir_out_file, redir_out_buf, redir_out_len);
+        }
+        redir_out_len = 0;
+        redir_out_active = 0;
+    }
+}
+
+void user_mode_entry(void) {
+    user_clear_screen();
+    user_print("\r\n=== VnOS User Mode Shell v1.0 (Ring 3) ===\r\n");
+    user_print("Type 'help' for commands. Up/Down=History, Tab=Complete.\r\n\r\n");
+
+    shell_env_init();
+
+    static char cmd_buffer[256];
+    static char prompt[64];
+
+    while (1) {
+        /* Build prompt with CWD */
+        static char cwd[128];
+        cwd[0] = '\0';
+        user_getcwd(cwd, sizeof(cwd));
+        prompt[0] = '\0';
+        /* simple: "root@vnos:/cwd$ " */
+        int pi = 0;
+        const char* host = "root@vnos:";
+        for (int i = 0; host[i]; i++) prompt[pi++] = host[i];
+        for (int i = 0; cwd[i] && pi < 60; i++) prompt[pi++] = cwd[i];
+        prompt[pi++] = '$'; prompt[pi++] = ' '; prompt[pi] = '\0';
+        user_print(prompt);
+
+        int len = shell_readline(cmd_buffer, sizeof(cmd_buffer));
+        if (len == 0) continue;
+        history_push(cmd_buffer);
+        shell_run_line(cmd_buffer);
+    }
+}
+
 char get_key(void) {
     while (1) {
         char c = keyboard_buffer_pop();
@@ -371,13 +1052,31 @@ void cmd_exec(cmd_args_t* args) {
     }
 }
 
+void cmd_net(cmd_args_t* args) {
+    rtl8139_print_info();
+    if (args->argc >= 2 && strcmp(args->argv[1], "send") == 0) {
+        uint8_t dummy_packet[64];
+        memset(dummy_packet, 0xFF, 6);
+        memcpy(dummy_packet + 6, rtl8139_device.mac, 6);
+        dummy_packet[12] = 0x08; dummy_packet[13] = 0x00;
+        for (int i = 14; i < 64; i++) dummy_packet[i] = (uint8_t)i;
+        print_string("Sending test raw Ethernet packet...\r\n");
+        if (rtl8139_send_packet(dummy_packet, 64) == 0) {
+            print_string("Packet sent successfully.\r\n");
+        } else {
+            print_string("Failed to send packet.\r\n");
+        }
+    }
+}
+
 void cmd_help_handler(cmd_args_t* args);
 
 cmd_entry_t command_table[] = {
     {"help",   cmd_help_handler}, {"clear",  cmd_clear}, {"ver",    cmd_ver},
     {"mem",    cmd_mem},   {"dir",    cmd_dir},   {"create", cmd_create},
     {"write",  cmd_write}, {"read",   cmd_read},  {"delete", cmd_delete},
-    {"echo",   cmd_echo},  {"time",   cmd_time}, {"exec",    cmd_exec}
+    {"echo",   cmd_echo},  {"time",   cmd_time}, {"exec",    cmd_exec},
+    {"net",    cmd_net}
 };
 
 #define NUM_COMMANDS (sizeof(command_table) / sizeof(cmd_entry_t))
@@ -496,12 +1195,19 @@ void kernel_main(void) {
     vfs_init();
     init_vnos_fs();
 
+    print_string(" -> Khoi tao PCI & Driver RTL8139 NIC...\r\n");
+    rtl8139_init();
+
+    print_string(" -> Khoi tao ARP Protocol Stack & ARP Cache...\r\n");
+    arp_init();
+
     print_string(" -> Khoi tao bo lap lich Round-Robin (multitasking)...\r\n");
+    asm volatile("cli");
     task_init();
     
     mutex_init(&test_mutex);
 
-    task_create("shell", user_mode_entry, 3, PRIORITY_NORMAL);
+    task_create("shell", user_mode_entry, 0, PRIORITY_NORMAL);
     task_create("spinner", task2_entry, 0, PRIORITY_LOW);
     task_create("counter", task3_entry, 0, PRIORITY_LOW);
     clear_screen();

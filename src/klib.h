@@ -20,4 +20,17 @@ char* strncpy(char* dest, const char* src, size_t n);
 char* strcat(char* dest, const char* src);
 
 void  print_uint(unsigned int n); 
+void  print_hex(unsigned int n);
+
+static inline uint32_t __attribute__((always_inline)) irq_save(void) {
+    uint32_t eflags;
+    asm volatile("pushfl; cli; pop %0" : "=r"(eflags) :: "memory");
+    return eflags;
+}
+
+static inline void __attribute__((always_inline)) irq_restore(uint32_t eflags) {
+    if (eflags & 0x200) {
+        asm volatile("sti");
+    }
+}
 #endif

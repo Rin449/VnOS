@@ -58,6 +58,32 @@ uint32_t pmm_alloc_frame(void) {
     return (uint32_t)(frame * PAGE_SIZE);
 }
 
+uint32_t pmm_alloc_contiguous(size_t count) {
+    if (count == 0) return 0;
+    if (count == 1) return pmm_alloc_frame();
+
+    size_t consecutive = 0;
+    int start_frame = -1;
+
+    for (uint32_t f = 0; f < TOTAL_FRAMES; f++) {
+        if (!bitmap_test(f)) {
+            if (consecutive == 0) start_frame = f;
+            consecutive++;
+            if (consecutive == count) {
+                for (size_t i = 0; i < count; i++) {
+                    bitmap_set(start_frame + i);
+                }
+                return (uint32_t)(start_frame * PAGE_SIZE);
+            }
+        } else {
+            consecutive = 0;
+            start_frame = -1;
+        }
+    }
+    print_string("PMM: OUT OF CONTIGUOUS PHYSICAL MEMORY!\r\n");
+    return 0;
+}
+
 void pmm_free_frame(uint32_t physical_addr) {
     uint32_t frame = physical_addr / PAGE_SIZE;
     if (frame < TOTAL_FRAMES) {

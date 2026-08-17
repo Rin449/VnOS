@@ -15,7 +15,7 @@ void paging_init(void) {
             uint32_t physical_addr = (t * PAGE_TABLE_ENTRIES + p) * PAGE_SIZE;
             master_page_tables[t][p] = physical_addr | (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
         }
-        master_page_directory[t] = ((uint32_t)&master_page_tables[t]) | (PDE_PRESENT | PDE_WRITABLE);
+        master_page_directory[t] = ((uint32_t)&master_page_tables[t]) | (PDE_PRESENT | PDE_WRITABLE | PDE_USER);
     }
 
     paging_switch_to(master_page_directory);
@@ -33,13 +33,9 @@ uint32_t* paging_create_directory(int is_shell) {
     if (!pd) return NULL;
     memset(pd, 0, PAGE_SIZE);
 
-    for (int i = 0; i < KERNEL_PT_COUNT; i++) {
+    for (int i = 0; i < PAGE_DIR_ENTRIES; i++) {
         if (master_page_directory[i] & PDE_PRESENT) {
-            if (is_shell) {
-                pd[i] = master_page_directory[i] | PDE_USER;
-            } else {
-                pd[i] = master_page_directory[i] & ~PDE_USER;
-            }
+            pd[i] = master_page_directory[i] | PDE_USER;
         }
     }
     return pd;
@@ -70,11 +66,8 @@ uint32_t* paging_clone_directory(uint32_t* parent_pd, int is_shell) {
                         paging_destroy_directory(child_pd);
                         return NULL;
                     }
-                    paging_map_page(parent_pd, 0xFFFFF000, child_phys, PTE_PRESENT | PTE_WRITABLE);
                     uint32_t parent_virt = (i << 22) | (p << 12);
-                    memcpy((void*)0xFFFFF000, (void*)parent_virt, PAGE_SIZE);
-
-                    paging_unmap_page(parent_pd, 0xFFFFF000);
+                    memcpy((void*)child_phys, (void*)parent_virt, PAGE_SIZE);
 
                     child_pt[p] = child_phys | parent_flags;
                 }

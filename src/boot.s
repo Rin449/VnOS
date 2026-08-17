@@ -13,10 +13,18 @@ start:
     mov sp, 0x7BFF
     mov si, msg
     call print_string
+
     xor ah, ah
     mov dl, [boot_drive]
     int 0x13
     jc disk_error
+
+    mov si, dap1
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    int 0x13
+    jnc .read_part2
+
     mov ah, 0x02
     mov al, 120
     mov ch, 0
@@ -24,9 +32,18 @@ start:
     mov dh, 0
     mov dl, [boot_drive]
     mov bx, 0x9000
-
     int 0x13
     jc disk_error
+    jmp .enable_a20
+
+.read_part2:
+    mov si, dap2
+    mov ah, 0x42
+    mov dl, [boot_drive]
+    int 0x13
+    jc disk_error
+
+.enable_a20:
     in al, 0x92
     or al, 00000010b
     out 0x92, al
@@ -56,6 +73,23 @@ print_string:
 boot_drive db 0
 msg db "Loading VnOS kernel...", 13, 10, 0
 err db "Disk read error!", 13, 10, 0
+
+dap1:
+    db 0x10
+    db 0x00
+    dw 120
+    dw 0x9000
+    dw 0x0000
+    dq 1
+
+dap2:
+    db 0x10
+    db 0x00
+    dw 60
+    dw 0x8000
+    dw 0x1000
+    dq 121
+
 gdt_start:
     dq 0x0000000000000000
 
